@@ -1,81 +1,77 @@
 """
-Configuration module for Real-Time Hand Gesture Virtual Mouse & Media Controller.
-Centralizes all system parameters, camera settings, thresholds, and HUD styling.
+Settings for the Hand Gesture Virtual Mouse & Media Controller.
+
+Every distance marked "palm" is measured in palm lengths, not in pixels, so the
+gestures work the same whether the hand is near the camera or far from it.
 """
 
-import pyautogui
+# ------------------------------------------------------------------------------
+# 1. CAMERA
+# ------------------------------------------------------------------------------
+CAMERA_INDEX = 0           # 0 = built-in webcam. Use 1 or 2 for a USB camera.
+CAM_WIDTH = 640
+CAM_HEIGHT = 480
+CAM_FPS = 30
+FLIP_HORIZONTAL = True     # Show the picture like a mirror
 
-# ==============================================================================
-# 1. CAMERA & RESOLUTION SETTINGS
-# ==============================================================================
-CAMERA_INDEX = 0          # Primary webcam (change to 1 or 2 for external USB cameras)
-CAM_WIDTH = 640           # Webcam capture width (pixels)
-CAM_HEIGHT = 480          # Webcam capture height (pixels)
-FLIP_HORIZONTAL = True    # Flip frame horizontally to act like a mirror
+# ------------------------------------------------------------------------------
+# 2. ACTIVE ZONE: the part of the picture that covers the whole screen (0.0 - 1.0)
+# ------------------------------------------------------------------------------
+# The bottom edge is at 66% on purpose. Lower than that, the palm leaves the
+# picture and the camera loses the hand before the cursor reaches the taskbar.
+ZONE_LEFT = 0.15
+ZONE_RIGHT = 0.85
+ZONE_TOP = 0.12
+ZONE_BOTTOM = 0.66
 
-# ==============================================================================
-# 2. SCREEN & ACTIVE REGION
-# ==============================================================================
-# Get primary monitor screen dimensions
-SCREEN_WIDTH, SCREEN_HEIGHT = pyautogui.size()
+# ------------------------------------------------------------------------------
+# 3. CURSOR FEEL
+# ------------------------------------------------------------------------------
+SMOOTH_MIN_CUTOFF = 0.8    # Lower = steadier when the hand is still
+SMOOTH_BETA = 0.006       # Higher = less lag when the hand moves fast
+SMOOTH_SPEED_CUTOFF = 10.0  # How quickly a change of speed is noticed
+CURSOR_AHEAD = 0.022       # Seconds the cursor looks ahead while the hand moves
+CURSOR_RATE = 120          # Cursor updates per second (the camera only gives 30)
+CURSOR_GLIDE = 0.010       # Seconds used to glide between two camera pictures
 
-# Active Region Margins (Frame Reduction):
-# Asymmetric horizontal and vertical margins allow reaching all 4 screen corners
-# naturally on widescreen monitors without straining or moving out of camera view.
-FRAME_REDUCTION_X = 65    # Horizontal deadzone margin (pixels)
-FRAME_REDUCTION_Y = 50    # Vertical deadzone margin (pixels)
-FRAME_REDUCTION = 60      # Legacy fallback
+# ------------------------------------------------------------------------------
+# 4. CLICK, DRAG AND SCROLL
+# ------------------------------------------------------------------------------
+PINCH_ON = 0.30            # palm: thumb and finger closer than this = pinch
+PINCH_OFF = 0.42           # palm: must open wider than this to let go
+DRAG_START = 0.13          # palm: move this far while pinching to start a drag
+DOUBLE_CLICK_TIME = 0.60   # Two pinches within this time click on the same spot
+SCROLL_TOGETHER = 0.33     # palm: index and middle closer than this = scroll
+SCROLL_STEP = 0.10         # palm: hand movement for one wheel step
 
-# ==============================================================================
-# 3. HIGH-SPEED ADAPTIVE SMOOTHING & MOTION
-# ==============================================================================
-# Velocity-Adaptive Smoothing:
-# Fast hand movement -> Low smoothing (1.3) = Zero perceptible lag, instant tracking
-# Slow movement -> Higher smoothing (3.2) = Eliminates hand tremors for clicking precision
-SMOOTHING_FAST = 1.3
-SMOOTHING_SLOW = 3.2
-SMOOTHING = 2.0           # Default reference
+# ------------------------------------------------------------------------------
+# 5. MEDIA
+# ------------------------------------------------------------------------------
+VOLUME_LOW_GAP = 0.50      # palm: thumb-index gap below this = volume down
+VOLUME_HIGH_GAP = 0.90     # palm: gap above this = volume up, in between = stay
+VOLUME_SLOWEST = 4         # Volume steps per second just outside the middle
+VOLUME_FASTEST = 14        # Volume steps per second at full stretch
 
-# Micro-movement deadzone (set very low so pointer moves freely to every pixel)
-DEADZONE_PIXELS = 0.5
+# ------------------------------------------------------------------------------
+# 6. HOLD TIMES (seconds)
+# ------------------------------------------------------------------------------
+PALM_HOLD = 0.75           # Open palm this long = switch mode
+MEDIA_HOLD = 0.25          # Fist, little finger or three fingers this long = act once
+LOST_HAND_GRACE = 0.25     # Hand may vanish this long without dropping a drag
 
-# ==============================================================================
-# 4. GESTURE DETECTION THRESHOLDS (PIXELS & TIMING)
-# ==============================================================================
-# Pinch distance thresholds (Euclidean distance between fingertip landmarks)
-LEFT_CLICK_DISTANCE = 32         # Index Tip (8) to Thumb Tip (4)
-RIGHT_CLICK_DISTANCE = 34        # Middle Tip (12) to Thumb Tip (4)
-DRAG_HOLD_DELAY = 0.40           # Seconds to hold pinch before initiating mouse drag
-CLICK_COOLDOWN = 0.28            # Minimum seconds between consecutive clicks
+# ------------------------------------------------------------------------------
+# 7. ON-SCREEN DISPLAY (colours are in BGR order)
+# ------------------------------------------------------------------------------
+COLOR_PRIMARY = (255, 180, 50)
+COLOR_SECONDARY = (230, 80, 160)
+COLOR_ACCENT = (0, 220, 255)
+COLOR_SUCCESS = (80, 220, 100)
+COLOR_WARNING = (0, 140, 255)
+COLOR_DANGER = (60, 60, 255)
+COLOR_TEXT = (255, 255, 255)
+COLOR_DARK = (25, 25, 25)
+COLOR_ACTIVE_BOX = (0, 255, 200)
 
-# Scroll Settings
-SCROLL_INDEX_MIDDLE_DIST = 45    # Max distance between index & middle to engage scroll mode
-SCROLL_SENSITIVITY = 15          # Pixels of vertical hand movement per scroll tick
-SCROLL_SPEED_MULTIPLIER = 140    # Scroll units per tick
-SCROLL_COOLDOWN = 0.05           # Minimum seconds between scroll increments
-
-# Media Controller Settings
-VOLUME_STEP = 2                  # Volume steps to increment/decrement
-VOLUME_COOLDOWN = 0.10           # Seconds between volume adjustments
-MEDIA_ACTION_COOLDOWN = 0.60     # Seconds cooldown for play/pause and mute triggers
-
-# Mode Toggle Cooldown
-MODE_TOGGLE_COOLDOWN = 1.0       # Cooldown in seconds for gesture-based mode toggle
-
-# ==============================================================================
-# 5. VISUAL HUD & THEME COLORS (BGR Format for OpenCV)
-# ==============================================================================
-COLOR_PRIMARY = (255, 180, 50)     # Neon Cyan / Sky Blue
-COLOR_SECONDARY = (230, 80, 160)   # Vivid Purple / Magenta
-COLOR_ACCENT = (0, 220, 255)       # Amber Gold
-COLOR_SUCCESS = (80, 220, 100)     # Lime Green
-COLOR_WARNING = (0, 140, 255)      # Orange
-COLOR_DANGER = (60, 60, 255)       # Crimson Red
-COLOR_TEXT = (255, 255, 255)        # Pure White
-COLOR_DARK = (25, 25, 25)          # Dark Charcoal Background
-COLOR_ACTIVE_BOX = (0, 255, 200)   # Cyan / Mint border for active region
-
-# HUD Display Toggles
 SHOW_FPS = True
 SHOW_LANDMARKS = True
 SHOW_ACTIVE_BOX = True

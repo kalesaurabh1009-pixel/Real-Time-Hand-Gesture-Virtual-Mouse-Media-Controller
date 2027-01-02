@@ -1,203 +1,303 @@
 """
-High-Performance Mouse Controller Module.
-Implements Windows Native SetCursorPos for zero-latency pointer glide,
-velocity-adaptive smoothing to eliminate lag while preventing hand tremors,
-and non-blocking click / drag / scroll dispatchers.
+Cursor, clicks, dragging and scrolling.
+
+- The cursor is smoothed by speed: steady when the hand is still, direct when it moves.
+- A small thread glides the cursor 120 times a second between two camera pictures.
+- When you pinch, the fingertip moves too. The click still lands where you were
+  pointing before the finger started to bend.
 """
 
-import sys
-import time
 import math
+import sys
+import threading
+import time
+from collections import deque
+
 import numpy as np
 import pyautogui
+
 import config
 
-# Configure PyAutoGUI for maximum speed
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.0
 
-# Detect Windows platform for ultra-fast native cursor positioning
 IS_WINDOWS = sys.platform.startswith("win")
+WHEEL_STEP = 120 if IS_WINDOWS else 1      # Windows counts one wheel step as 120
 if IS_WINDOWS:
     import ctypes
-    user32 = ctypes.windll.user32
+
+INDEX_KNUCKLE, INDEX_TIP = 5, 8
+
+
+def set_cursor(x, y):
+    if IS_WINDOWS:
+        ctypes.windll.user32.SetCursorPos(x, y)
+    else:
+        pyautogui.moveTo(x, y)
+
+
+class SmoothPoint:
+    """One Euro filter for a point: less smoothing when it moves faster."""
+
+    def __init__(self):
+        self.value = None
+
+    def reset(self, value=None, now=0.0):
+        self.value = None if value is None else np.array(value, float)
+        self.raw = self.value
+        self.speed = np.zeros(2)
+        self.time = now
+
+    def __call__(self, value, now):
+        value = np.array(value, float)
+        if self.value is None:
+            self.reset(value, now)
+            return self.value
+        dt = min(max(now - self.time, 0.001), 0.2)
+        self.time = now
+        self.speed += self._share(config.SMOOTH_SPEED_CUTOFF, dt) * ((value - self.raw) / dt - self.speed)
+        self.raw = value
+        cutoff = config.SMOOTH_MIN_CUTOFF + config.SMOOTH_BETA * math.hypot(*self.speed)
+        self.value = self.value + self._share(cutoff, dt) * (value - self.value)
+        return self.value
+
+    def ahead(self, seconds):
+        """Where the point will be in a moment. Only fast, steady movement counts."""
+        speed = math.hypot(*self.speed)
+        sure = min(max((speed - 150) / 600, 0.0), 1.0)
+        return self.value + self.speed * seconds * sure
+
+    @staticmethod
+    def _share(cutoff, dt):
+        return 1.0 / (1.0 + 1.0 / (2 * math.pi * cutoff * dt))
+
+
+class CursorGlide(threading.Thread):
+    """Moves the real cursor smoothly to the newest target, and rests when there is none."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._target = self._spot = self._shown = None
+        self._running = True
+
+    def go_to(self, spot):
+        with self._lock:
+            if self._target is None:
+                self._spot = np.array(pyautogui.position(), float)   # start from the real cursor
+                self._shown = None
+            self._target = np.array(spot, float)
+        self._wake.set()
+
+    def jump(self, spot):
+        """Puts the cursor there at once (used for clicks) and stops gliding."""
+        with self._lock:
+            self._target = None
+            set_cursor(int(round(spot[0])), int(round(spot[1])))
+
+    def rest(self):
+        """Lets go of the cursor, so the normal mouse works too."""
+        with self._lock:
+            self._target = None
+
+    def step(self, dt):
+        with self._lock:
+            if self._target is None:
+                return False
+            self._spot = self._spot + (self._target - self._spot) * (1 - math.exp(-dt / config.CURSOR_GLIDE))
+            arrived = np.abs(self._target - self._spot).max() < 0.4
+            if arrived:
+                self._spot = self._target
+            shown = (int(round(self._spot[0])), int(round(self._spot[1])))
+            if shown != self._shown:
+                set_cursor(*shown)
+                self._shown = shown
+            if arrived:
+                self._target = None
+            return not arrived
+
+    def run(self):
+        if IS_WINDOWS:
+            ctypes.windll.winmm.timeBeginPeriod(1)      # exact short waits
+        before = time.perf_counter()
+        while self._running:
+            now = time.perf_counter()
+            moving = self.step(min(now - before, 0.05))
+            before = now
+            if moving:
+                time.sleep(1.0 / config.CURSOR_RATE)
+            else:
+                self._wake.wait(0.5)
+                self._wake.clear()
+                before = time.perf_counter() - 1.0 / config.CURSOR_RATE
+        if IS_WINDOWS:
+            ctypes.windll.winmm.timeEndPeriod(1)
+
+    def stop(self):
+        self._running = False
+        self._wake.set()
 
 
 class MouseController:
-    """
-    Translates hand coordinates and gestures into OS-level mouse commands
-    with zero-latency native cursor dispatch and velocity-adaptive smoothing.
-    """
-
     def __init__(self):
-        self.screen_w = config.SCREEN_WIDTH
-        self.screen_h = config.SCREEN_HEIGHT
-        self.margin_x = getattr(config, "FRAME_REDUCTION_X", 65)
-        self.margin_y = getattr(config, "FRAME_REDUCTION_Y", 50)
-        self.cam_w = config.CAM_WIDTH
-        self.cam_h = config.CAM_HEIGHT
+        self.screen = np.array(pyautogui.size(), float)
+        self.glide = CursorGlide()
+        self.smooth = SmoothPoint()
+        self.holding = False             # left button is down
+        self.dragging = False
+        self.time = 0.0
+        self.released = -10.0            # when the left button was let go
+        self.last_click = None           # (time, spot) of the last click that was not a drag
+        self.reset()
 
-        # Position tracking for adaptive smoothing
-        self.prev_x = self.screen_w // 2
-        self.prev_y = self.screen_h // 2
-        self.curr_x = self.prev_x
-        self.curr_y = self.prev_y
+    def start(self):
+        self.glide.start()
 
-        # Timing and state trackers
-        self.last_left_click = 0.0
-        self.last_right_click = 0.0
-        self.last_scroll_time = 0.0
-        self.pinch_start_time = 0.0
-        self.is_dragging = False
-        self.prev_scroll_y = None
+    def reset(self):
+        """Forgets the hand. Called when the hand is gone or the mode changes."""
+        self.release()
+        self.smooth.reset()
+        self.glide.rest()
+        self.spot = None                 # where the cursor is meant to be
+        self.waiting = False             # True while the cursor waits for the fingers
+        self.wait_end = self.next_wait = 0.0
+        self.offset = np.zeros(2)        # fades out after the cursor has waited
+        self.history = deque(maxlen=40)  # (time, index gap, middle gap, spot, knuckle)
+        self.seen = False
+        self.stop_scroll()
 
-    def move_cursor(self, raw_x, raw_y):
-        """
-        Maps camera coordinates to monitor resolution using asymmetric margin interpolation
-        and applies velocity-adaptive smoothing for instant tracking without lag.
+    # ------------------------------------------------------------- the hand
+    def look(self, hand, size, now):
+        """Takes in the newest hand picture. Must be called once for every picture."""
+        self.dt = min(max(now - self.time, 0.001), 0.2) if self.seen else 0.033
+        self.time, self.seen = now, True
+        self.size = np.array(size, float)
+        self.palm = hand.palm
+        self.tip = np.array(hand.points[INDEX_TIP], float)
+        self.knuckle = np.array(hand.points[INDEX_KNUCKLE], float)
+        self.history.append((now, hand.index_gap, hand.middle_gap, self.spot, self.knuckle))
 
-        :param raw_x: X coordinate of index fingertip in camera frame
-        :param raw_y: Y coordinate of index fingertip in camera frame
-        :return: (screen_x, screen_y) mapped screen coordinates
-        """
-        # Interpolate from active camera rectangle to monitor resolution
-        target_x = np.interp(
-            raw_x,
-            (self.margin_x, self.cam_w - self.margin_x),
-            (0, self.screen_w),
-        )
-        target_y = np.interp(
-            raw_y,
-            (self.margin_y, self.cam_h - self.margin_y),
-            (0, self.screen_h),
-        )
+    def _to_screen(self, point):
+        low = np.array([config.ZONE_LEFT, config.ZONE_TOP])
+        high = np.array([config.ZONE_RIGHT, config.ZONE_BOTTOM])
+        return (point / self.size - low) / (high - low) * self.screen
 
-        # Calculate movement distance in this frame
-        dx = target_x - self.prev_x
-        dy = target_y - self.prev_y
-        dist = math.hypot(dx, dy)
+    def _on_screen(self, spot):
+        return np.clip(spot, 0, self.screen - 1)
 
-        # Velocity-Adaptive Smoothing:
-        # Fast hand movement -> Low smoothing (1.3) = Zero lag, moves freely across screen
-        # Slow hand movement -> Higher smoothing (3.2) = Steady precision for targeting
-        if dist > 35:
-            smooth_factor = config.SMOOTHING_FAST
-        elif dist > 12:
-            t = (dist - 12) / (35 - 12)
-            smooth_factor = config.SMOOTHING_SLOW - t * (config.SMOOTHING_SLOW - config.SMOOTHING_FAST)
-        else:
-            smooth_factor = config.SMOOTHING_SLOW
-
-        # Smooth position
-        new_x = self.prev_x + dx / smooth_factor
-        new_y = self.prev_y + dy / smooth_factor
-
-        self.curr_x = new_x
-        self.curr_y = new_y
-        self.prev_x = new_x
-        self.prev_y = new_y
-
-        # Clamp safely within monitor boundaries
-        clamped_x = int(np.clip(self.curr_x, 0, self.screen_w - 1))
-        clamped_y = int(np.clip(self.curr_y, 0, self.screen_h - 1))
-
-        # Use native Windows SetCursorPos for zero-latency hardware cursor placement
-        if IS_WINDOWS:
-            user32.SetCursorPos(clamped_x, clamped_y)
-        else:
-            pyautogui.moveTo(clamped_x, clamped_y)
-
-        return clamped_x, clamped_y
-
-    def left_click(self):
-        """
-        Triggers an OS-level Left Click if cooldown has elapsed.
-        :return: True if click was triggered, False otherwise
-        """
-        now = time.time()
-        if now - self.last_left_click >= config.CLICK_COOLDOWN:
-            pyautogui.click(button="left")
-            self.last_left_click = now
-            return True
+    def _pinching(self):
+        """True while thumb and index quickly close (or open after a click) and the hand stays."""
+        gap = self.history[-1][1]
+        opens = self.time - self.released < 0.35
+        for when, earlier, _, _, place in self.history:
+            if self.time - when <= 0.14:
+                stays = math.hypot(*(self.knuckle - place)) < 0.22 * self.palm
+                return stays and (earlier - gap > 0.10 or (opens and gap - earlier > 0.10))
         return False
+
+    def _opening(self):
+        """True when a closed pinch has just begun to open."""
+        recent = [entry[1] for entry in self.history if self.time - entry[0] < 0.4]
+        return self.history[-1][1] > min(recent) + 0.06
+
+    def _spot_before_pinch(self, finger):
+        """Where the cursor was before this finger (1 = index, 2 = middle) began to bend."""
+        recent = [entry for entry in self.history if self.time - entry[0] < 0.6 and entry[3] is not None]
+        if not recent:
+            return self._on_screen(self._to_screen(self.tip))
+        widest = max(entry[finger] for entry in recent)
+        spot = next(entry[3] for entry in reversed(recent) if entry[finger] >= 0.92 * widest)
+        if self.last_click is not None:
+            when, place = self.last_click
+            if self.time - when < config.DOUBLE_CLICK_TIME and math.hypot(*(spot - place)) < 0.05 * self.screen[0]:
+                return place             # a quick second pinch hits the same spot: double click
+        return spot
+
+    # ------------------------------------------------------------- actions
+    def move(self):
+        """Cursor follows the fingertip. It waits while the fingers close or open for a pinch."""
+        if self._wait_for_fingers():
+            self.glide.go_to(self.spot)
+            return
+        target = self._to_screen(self.tip)
+        if self.waiting:                 # go on from here without a jump
+            self.waiting = False
+            self.offset = self.spot - target
+            self.smooth.reset(self.spot, self.time)
+        self.offset = self.offset * math.exp(-self.dt / 0.10)
+        self._follow(target + self.offset)
+
+    def _wait_for_fingers(self):
+        if self.spot is None or not self._pinching():
+            return False
+        if not self.waiting:
+            if self.time < self.next_wait:
+                return False
+            self.waiting, self.wait_end = True, self.time + 0.30
+            self.next_wait = self.time + 0.80        # a wobbling thumb cannot hold the cursor
+            self.spot = self._spot_before_pinch(1)
+        return self.time < self.wait_end
+
+    def _follow(self, target):
+        self.spot = self._on_screen(self.smooth(target, self.time))
+        self.glide.go_to(self._on_screen(self.smooth.ahead(config.CURSOR_AHEAD)))
+
+    def press(self):
+        """Thumb and index have just met: left button down."""
+        self.spot = self._spot_before_pinch(1)
+        self.press_knuckle = self.knuckle
+        self.glide.jump(self.spot)
+        pyautogui.mouseDown(button="left")
+        self.holding, self.dragging = True, False
+
+    def hold(self):
+        """Pinch goes on. The cursor stays still until the whole hand moves: then it drags."""
+        if self._opening():              # letting go: no last-moment movement
+            return self.dragging
+        if not self.dragging:
+            if math.hypot(*(self.knuckle - self.press_knuckle)) < config.DRAG_START * self.palm:
+                return False
+            self.dragging = True
+            self.press_spot = self.spot
+            self.smooth.reset(self.spot, self.time)
+        # The knuckle moves only with the whole hand, so bending a finger does not disturb the drag.
+        moved = self._to_screen(self.knuckle) - self._to_screen(self.press_knuckle)
+        self._follow(self.press_spot + moved)
+        return True
+
+    def release(self):
+        if not self.holding:
+            return
+        if self.dragging:
+            self.glide.jump(self.spot)   # the drop must happen exactly here
+        pyautogui.mouseUp(button="left")
+        self.last_click = None if self.dragging else (self.time, self.spot)
+        self.holding = self.dragging = False
+        self.released = self.time
+        self._wait_after_click()
 
     def right_click(self):
-        """
-        Triggers an OS-level Right Click if cooldown has elapsed.
-        :return: True if click was triggered, False otherwise
-        """
-        now = time.time()
-        if now - self.last_right_click >= config.CLICK_COOLDOWN:
-            pyautogui.rightClick()
-            self.last_right_click = now
-            return True
-        return False
+        self.spot = self._spot_before_pinch(2)
+        self.glide.jump(self.spot)
+        pyautogui.click(button="right")
+        self.last_click = None
+        self._wait_after_click()
 
-    def double_click(self):
-        """
-        Triggers an OS-level Double Click if cooldown has elapsed.
-        :return: True if double click triggered, False otherwise
-        """
-        now = time.time()
-        if now - self.last_left_click >= config.CLICK_COOLDOWN:
-            pyautogui.doubleClick()
-            self.last_left_click = now
-            return True
-        return False
+    def _wait_after_click(self):
+        self.waiting, self.wait_end, self.next_wait = True, self.time + 0.30, 0.0
 
-    def update_drag_state(self, is_pinched):
-        """
-        Manages drag-and-drop state. If pinch is held longer than DRAG_HOLD_DELAY,
-        mouse down is triggered until the pinch is released.
+    def scroll(self):
+        """Moves the page with the hand. Returns 1 for up, -1 for down, 0 for no movement."""
+        if self.scroll_y is not None:
+            self.scroll_part += (self.scroll_y - self.knuckle[1]) / self.palm / config.SCROLL_STEP
+        self.scroll_y = self.knuckle[1]
+        steps = int(self.scroll_part)
+        if steps:
+            self.scroll_part -= steps
+            pyautogui.scroll(steps * WHEEL_STEP)
+        return (steps > 0) - (steps < 0)
 
-        :param is_pinched: Boolean indicating if thumb & index are pinched
-        :return: Current drag state (True if currently dragging)
-        """
-        now = time.time()
-
-        if is_pinched:
-            if self.pinch_start_time == 0.0:
-                self.pinch_start_time = now
-            elif now - self.pinch_start_time >= config.DRAG_HOLD_DELAY and not self.is_dragging:
-                pyautogui.mouseDown()
-                self.is_dragging = True
-        else:
-            if self.is_dragging:
-                pyautogui.mouseUp()
-                self.is_dragging = False
-            self.pinch_start_time = 0.0
-
-        return self.is_dragging
-
-    def scroll(self, current_y):
-        """
-        Performs continuous window scrolling based on vertical hand movement.
-
-        :param current_y: Current vertical coordinate of fingers
-        :return: Integer direction (1 for UP, -1 for DOWN, 0 for idle)
-        """
-        now = time.time()
-        if self.prev_scroll_y is None:
-            self.prev_scroll_y = current_y
-            return 0
-
-        dy = self.prev_scroll_y - current_y  # Inverted: moving hand UP means positive dy
-        direction = 0
-
-        if now - self.last_scroll_time >= config.SCROLL_COOLDOWN:
-            if dy > config.SCROLL_SENSITIVITY:  # Hand moved UP -> Scroll UP
-                pyautogui.scroll(config.SCROLL_SPEED_MULTIPLIER)
-                self.last_scroll_time = now
-                self.prev_scroll_y = current_y
-                direction = 1
-            elif dy < -config.SCROLL_SENSITIVITY:  # Hand moved DOWN -> Scroll DOWN
-                pyautogui.scroll(-config.SCROLL_SPEED_MULTIPLIER)
-                self.last_scroll_time = now
-                self.prev_scroll_y = current_y
-                direction = -1
-
-        return direction
-
-    def reset_scroll(self):
-        """Resets scroll reference position when exiting scroll mode."""
-        self.prev_scroll_y = None
+    def stop_scroll(self):
+        self.scroll_y = None
+        self.scroll_part = 0.0

@@ -1,123 +1,47 @@
-"""
-Media Controller Module using PyAutoGUI.
-Handles multimedia actions: Volume Up/Down, Mute/Unmute, Play/Pause,
-and Next/Previous Track with cooldown protection.
-"""
+"""Volume, play/pause, mute and next track, sent as the normal media keys."""
 
-import time
-import numpy as np
 import pyautogui
+
 import config
 
 
 class MediaController:
-    """
-    Translates hand gestures into OS-level multimedia controls.
-    """
-
     def __init__(self):
-        self.last_volume_time = 0.0
-        self.last_media_action_time = 0.0
-        self.last_distance = None
-        self.virtual_volume_level = 50  # 0 to 100% representation for visual HUD
+        self._steps = 0.0
+        self._pushing = 0.0      # how long the volume has been moving, for a soft start
 
-    def change_volume(self, direction):
-        """
-        Adjusts system audio volume up or down.
+    def play_pause(self):
+        pyautogui.press("playpause")
 
-        :param direction: +1 for Volume Up, -1 for Volume Down
-        :return: True if volume key was pressed, False otherwise
-        """
-        now = time.time()
-        if now - self.last_volume_time >= config.VOLUME_COOLDOWN:
-            if direction > 0:
-                pyautogui.press("volumeup")
-                self.virtual_volume_level = min(100, self.virtual_volume_level + 2)
-            elif direction < 0:
-                pyautogui.press("volumedown")
-                self.virtual_volume_level = max(0, self.virtual_volume_level - 2)
-            self.last_volume_time = now
-            return True
-        return False
-
-    def map_distance_to_volume(self, length, min_dist=30, max_dist=180):
-        """
-        Maps Euclidean pinch distance between thumb and index finger to continuous volume adjustments.
-
-        :param length: Current Euclidean distance between thumb and index tips
-        :param min_dist: Minimum distance threshold (corresponds to ~0% volume)
-        :param max_dist: Maximum distance threshold (corresponds to ~100% volume)
-        :return: (action_name, volume_percentage)
-        """
-        clamped_length = np.clip(length, min_dist, max_dist)
-        target_vol = int(np.interp(clamped_length, [min_dist, max_dist], [0, 100]))
-        self.virtual_volume_level = target_vol
-
-        now = time.time()
-        action = None
-
-        if self.last_distance is not None and (now - self.last_volume_time >= config.VOLUME_COOLDOWN):
-            delta = length - self.last_distance
-            if delta > 4:  # Expanding fingers -> Volume Up
-                pyautogui.press("volumeup")
-                self.last_volume_time = now
-                action = "VOL +"
-            elif delta < -4:  # Pinching closer -> Volume Down
-                pyautogui.press("volumedown")
-                self.last_volume_time = now
-                action = "VOL -"
-
-        self.last_distance = length
-        return action, self.virtual_volume_level
-
-    def reset_volume_tracking(self):
-        """Resets distance tracking when fingers are not in volume pinch gesture."""
-        self.last_distance = None
-
-    def toggle_play_pause(self):
-        """
-        Triggers Play / Pause media toggle.
-        :return: True if triggered, False if on cooldown
-        """
-        now = time.time()
-        if now - self.last_media_action_time >= config.MEDIA_ACTION_COOLDOWN:
-            pyautogui.press("playpause")
-            self.last_media_action_time = now
-            return True
-        return False
-
-    def toggle_mute(self):
-        """
-        Triggers Mute / Unmute audio toggle.
-        :return: True if triggered, False if on cooldown
-        """
-        now = time.time()
-        if now - self.last_media_action_time >= config.MEDIA_ACTION_COOLDOWN:
-            pyautogui.press("volumemute")
-            self.last_media_action_time = now
-            return True
-        return False
+    def mute(self):
+        pyautogui.press("volumemute")
 
     def next_track(self):
-        """
-        Skips to Next Track.
-        :return: True if triggered, False if on cooldown
-        """
-        now = time.time()
-        if now - self.last_media_action_time >= config.MEDIA_ACTION_COOLDOWN:
-            pyautogui.press("nexttrack")
-            self.last_media_action_time = now
-            return True
-        return False
+        pyautogui.press("nexttrack")
 
-    def prev_track(self):
+    def volume(self, gap, dt):
         """
-        Skips to Previous Track.
-        :return: True if triggered, False if on cooldown
+        Fingers wide apart: volume goes up. Close together: down. In the middle: stays.
+        The farther from the middle, the faster. Returns 1 (up), -1 (down) or 0 (stays).
         """
-        now = time.time()
-        if now - self.last_media_action_time >= config.MEDIA_ACTION_COOLDOWN:
-            pyautogui.press("prevtrack")
-            self.last_media_action_time = now
-            return True
-        return False
+        if gap > config.VOLUME_HIGH_GAP:
+            direction, far = 1, (gap - config.VOLUME_HIGH_GAP) / 0.30
+        elif gap < config.VOLUME_LOW_GAP:
+            direction, far = -1, (config.VOLUME_LOW_GAP - gap) / 0.30
+        else:
+            self.stop_volume()
+            return 0
+        if self._pushing * direction < 0:        # changed direction
+            self.stop_volume()
+        self._pushing += direction * dt
+        soft = min(1.0, abs(self._pushing) / 0.6)
+        speed = config.VOLUME_SLOWEST + (config.VOLUME_FASTEST - config.VOLUME_SLOWEST) * min(1.0, far) * soft
+        self._steps += speed * dt
+        while self._steps >= 1:
+            pyautogui.press("volumeup" if direction > 0 else "volumedown")
+            self._steps -= 1
+        return direction
+
+    def stop_volume(self):
+        self._steps = 0.0
+        self._pushing = 0.0

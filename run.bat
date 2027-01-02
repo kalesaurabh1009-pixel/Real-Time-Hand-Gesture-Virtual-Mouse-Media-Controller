@@ -1,23 +1,16 @@
 @echo off
-title Real-Time Hand Gesture Virtual Mouse & Media Controller
-echo ==============================================================================
-echo   Launching Real-Time Hand Gesture Virtual Mouse & Media Controller
-echo ==============================================================================
-echo.
+title Hand Gesture Virtual Mouse
+cd /d "%~dp0"
 python --version >nul 2>&1
-if %errorlevel% neq 0 (
-    echo [ERROR] Python is not found in your system PATH.
-    echo Please install Python and add it to PATH.
+if errorlevel 1 (
+    echo [ERROR] Python was not found.
+    echo Install Python from https://www.python.org/ and tick "Add Python to PATH".
     pause
     exit /b 1
 )
-
-echo [*] Starting main application loop...
 python main.py
-
-if %errorlevel% neq 0 (
+if errorlevel 1 (
     echo.
-    echo [!] Program exited with an error code: %errorlevel%
-    echo If missing modules are reported, please run install.bat first.
+    echo The program stopped with an error. If it says "No module named ...", run install.bat first.
     pause
 )
